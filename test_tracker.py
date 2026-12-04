@@ -1,12 +1,18 @@
 """Unit tests for every route in the portfolio tracker."""
 
 from unittest import TestCase
+from unittest.mock import patch
+from types import SimpleNamespace
+import json
+
+import main
 
 from drafter import Button, Header, Link, Paragraph, TextBox, assert_has
 
 from main import (
     State, Stock, add_stock, edit_stock, holdings, home, index, initial_state,
-    remove_stock, save_price, save_settings, save_stock, settings, summary,
+    confirm_remove_stock, decode_portfolio, load_portfolio, remove_stock,
+    save_portfolio, save_price, save_settings, save_stock, settings, summary,
 )
 
 
@@ -58,6 +64,7 @@ class TrackerTests(TestCase):
         page = edit_stock(state, 0)
         self.assertTrue(assert_has(page, Header("Edit ABC"), quiet=True))
         self.assertTrue(assert_has(page, TextBox("new_price", "75.0", id="new_price"), quiet=True))
+        self.assertTrue(assert_has(page, Link("Cancel / Back to Holdings", "holdings"), quiet=True))
         self.assertTrue(assert_has(edit_stock(state, -1), Header("My Holdings"), quiet=True))
 
     def test_save_price(self) -> None:
@@ -69,10 +76,69 @@ class TrackerTests(TestCase):
         self.assertEqual(state.stocks, [Stock("ABC", 2, 100, 75), Stock("XYZ", 3, 8, 0)])
 
     def test_remove_stock(self) -> None:
-        """Remove the chosen holding and ignore out-of-range selections."""
+        """Requesting removal keeps the stock; only confirmation deletes it."""
         state = State([Stock("ABC", 2, 100, 75), Stock("XYZ", 3, 8, 9)], "Demo", 0, 0)
         self.assertEqual(len(remove_stock(state, 4).state.stocks), 2)
-        self.assertEqual(remove_stock(state, 0).state.stocks, [Stock("XYZ", 3, 8, 9)])
+        confirmation = remove_stock(state, 0)
+        self.assertEqual(len(state.stocks), 2)
+        self.assertTrue(assert_has(confirmation, Link("Cancel / Keep holding", "holdings"), quiet=True))
+        self.assertTrue(assert_has(confirmation, Button("Yes, remove holding", "confirm_remove_stock",
+                                                      [("stock_index", 0)], classes="tracker-remove"), quiet=True))
+        self.assertEqual(len(holdings(state).state.stocks), 2)
+        self.assertEqual(len(confirm_remove_stock(state, -1).state.stocks), 2)
+        self.assertEqual(confirm_remove_stock(state, 0).state.stocks, [Stock("XYZ", 3, 8, 9)])
+
+    def test_refresh_action_urls(self) -> None:
+        """Opening an action URL without form arguments cannot repeat mutations."""
+        state = State([Stock("ABC", 2, 100, 75)], "Demo", 500, 50)
+        expected = State([Stock("ABC", 2, 100, 75)], "Demo", 500, 50)
+        for action in (save_stock, save_price, save_settings, remove_stock, confirm_remove_stock, edit_stock):
+            with self.subTest(action=action.__name__):
+                self.assertEqual(action(state).state, expected)
+
+    def test_local_storage_round_trip(self) -> None:
+        """Restore every field and edited price, including fractional shares and cash."""
+        saved = {}
+        storage = SimpleNamespace(getItem=lambda key: saved.get(key),
+                                  setItem=lambda key, value: saved.__setitem__(key, value))
+        with patch.dict("sys.modules", {"js": SimpleNamespace(localStorage=storage)}), \
+                patch.object(main, "STORAGE_LOAD_ERROR", ""):
+            self.assertEqual(load_portfolio(), initial_state())
+            state = initial_state()
+            save_stock(state, "AAPL", "2.5", "100", "110")
+            save_settings(state, "My saved portfolio", "500", "50")
+            save_price(state, 0, "90")
+            self.assertEqual(load_portfolio(), state)
+            self.assertEqual(load_portfolio().stocks, [Stock("AAPL", 2.5, 100, 90)])
+            confirm_remove_stock(state, 0)
+            self.assertEqual(load_portfolio(), State([], "My saved portfolio", 500, 50))
+
+    def test_storage_failures(self) -> None:
+        """Blocked or damaged storage must not crash or overwrite a saved record."""
+        storage = SimpleNamespace(getItem=lambda key: "invalid JSON",
+                                  setItem=lambda key, value: self.fail("Damaged data was overwritten"))
+        with patch.dict("sys.modules", {"js": SimpleNamespace(localStorage=storage)}), \
+                patch.object(main, "STORAGE_LOAD_ERROR", ""):
+            self.assertEqual(load_portfolio(), initial_state())
+            self.assertIn("could not be loaded", save_portfolio(initial_state()))
+        def blocked(*args):
+            raise RuntimeError("Browser denied storage")
+        storage = SimpleNamespace(getItem=blocked, setItem=blocked)
+        with patch.dict("sys.modules", {"js": SimpleNamespace(localStorage=storage)}), \
+                patch.object(main, "STORAGE_LOAD_ERROR", ""):
+            self.assertIn("saving is unavailable", save_portfolio(initial_state()))
+            self.assertEqual(load_portfolio(), initial_state())
+
+    def test_invalid_saved_values(self) -> None:
+        """Reject saved data that could break calculations or stock validation."""
+        for portfolio in (
+            {"stocks": [], "portfolio_name": "Demo", "investment_goal": -1, "cash_balance": 0},
+            {"stocks": [{"symbol": "ABC", "shares": 1, "purchase_price": 0, "current_price": 3}],
+             "portfolio_name": "Demo", "investment_goal": 0, "cash_balance": 0},
+            {"stocks": [], "portfolio_name": "Demo", "investment_goal": 0, "cash_balance": float("inf")},
+        ):
+            with self.subTest(portfolio=portfolio), self.assertRaises(ValueError):
+                decode_portfolio(json.dumps({"version": 1, "portfolio": portfolio}))
 
     def test_summary(self) -> None:
         """Show weighted stock performance, the top return, and goal progress including cash."""
