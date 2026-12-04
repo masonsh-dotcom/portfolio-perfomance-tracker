@@ -1,6 +1,7 @@
 """Portfolio Performance Tracker, a CISC106 web app built with Drafter."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import json
 from math import isfinite
 
 from drafter import (
@@ -22,7 +23,7 @@ class Stock:
 
 @dataclass
 class State:
-    """Holdings and settings for the current browser session."""
+    """Holdings and settings, saved locally in the visitor's browser."""
 
     stocks: list[Stock]
     portfolio_name: str
@@ -33,6 +34,84 @@ class State:
 def initial_state() -> State:
     """Start with an empty portfolio, no goal, and no cash."""
     return State([], "My Portfolio", 0.0, 0.0)
+
+
+STORAGE_KEY = "cisc106-portfolio-performance-tracker-v1"
+STORAGE_LOAD_ERROR = ""
+
+
+def decode_portfolio(raw: str) -> State:
+    """Validate a saved JSON portfolio before rebuilding its dataclasses."""
+    data = json.loads(raw)
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise ValueError("Unsupported portfolio format")
+    portfolio = data.get("portfolio")
+    if not isinstance(portfolio, dict):
+        raise ValueError("Missing portfolio")
+    name = portfolio.get("portfolio_name")
+    records = portfolio.get("stocks")
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 60 or not isinstance(records, list):
+        raise ValueError("Invalid name or holdings")
+
+    def amount(value: object, minimum: float) -> float:
+        """Require a finite JSON number within the allowed range."""
+        if type(value) not in (int, float) or not isfinite(value) or not minimum <= value <= 1_000_000_000:
+            raise ValueError("Invalid saved amount")
+        return float(value)
+
+    stocks = []
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("Invalid holding")
+        symbol = record.get("symbol")
+        if not isinstance(symbol, str) or not 1 <= len(symbol) <= 12 or any(
+            char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-" for char in symbol
+        ) or not any(char in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" for char in symbol):
+            raise ValueError("Invalid saved ticker")
+        stocks.append(Stock(symbol, amount(record.get("shares"), 0.000001),
+                            amount(record.get("purchase_price"), 0.000001),
+                            amount(record.get("current_price"), 0.0)))
+    # Deposits accumulate, so the total cash balance may exceed the per-deposit limit.
+    cash = portfolio.get("cash_balance")
+    if type(cash) not in (int, float) or not isfinite(cash) or cash < 0:
+        raise ValueError("Invalid saved cash balance")
+    return State(stocks, name, amount(portfolio.get("investment_goal"), 0.0), float(cash))
+
+
+def load_portfolio() -> State:
+    """Restore this browser's saved portfolio; keep damaged data untouched."""
+    global STORAGE_LOAD_ERROR
+    STORAGE_LOAD_ERROR = ""
+    try:
+        import js
+    except ImportError:
+        return initial_state()  # Normal Python tests and Drafter's compile step.
+    try:
+        raw = js.localStorage.getItem(STORAGE_KEY)
+        return decode_portfolio(str(raw)) if raw else initial_state()
+    except Exception:
+        # Browser storage can be blocked or contain an unreadable older record.
+        STORAGE_LOAD_ERROR = ("The saved portfolio could not be loaded. Changes are temporary "
+                              "and will not overwrite the saved copy. Check browser storage settings.")
+        return initial_state()
+
+
+def save_portfolio(state: State) -> str:
+    """Save all four State fields locally and report storage failures honestly."""
+    if STORAGE_LOAD_ERROR:
+        return STORAGE_LOAD_ERROR
+    try:
+        import js
+    except ImportError:
+        return "Portfolio saving becomes available when this site runs in your browser."
+    try:
+        js.localStorage.setItem(STORAGE_KEY, json.dumps(
+            {"version": 1, "portfolio": asdict(state)}, allow_nan=False))
+    except Exception:
+        return "Browser saving is unavailable. Your changes are temporary and may be lost on reload."
+    return ("Portfolio saved automatically in this browser. Refreshing or reopening the site "
+            "in the same browser keeps your holdings and settings. Clearing site data removes "
+            "the saved copy; private browsing and other browsers or devices do not share it.")
 
 
 def totals(stocks: list[Stock]) -> tuple[float, float]:
@@ -105,8 +184,7 @@ def screen(state: State, title: str, content: list) -> Page:
     return Page(state, [Div(
         Paragraph("Portfolio Performance Tracker", classes="tracker-brand"),
         navigation, Header(title), *content,
-        Paragraph("Temporary portfolio: holdings, portfolio name, goal, and cash are not permanently saved. "
-                  "Reloading or reopening the site starts an empty portfolio."),
+        Paragraph(save_portfolio(state)),
         classes="tracker",
     )])
 
@@ -167,9 +245,11 @@ def add_stock(state: State, message: str = "", symbol: str = "", shares: str = "
 
 
 @route
-def save_stock(state: State, symbol: str, shares: str,
-               purchase_price: str, current_price: str) -> Page:
+def save_stock(state: State, symbol: str | None = None, shares: str = "",
+               purchase_price: str = "", current_price: str = "") -> Page:
     """Validate and add a holding, or show the form with an error."""
+    if symbol is None:
+        return holdings(state)  # Reloading a form-action URL must not repeat the action.
     ticker = symbol.strip().upper()
     quantity = read_number(shares, 0.000001)
     purchase = read_number(purchase_price, 0.000001)
@@ -220,7 +300,7 @@ def holdings(state: State, message: str = "") -> Page:
 
 
 @route
-def edit_stock(state: State, stock_index: int, message: str = "", new_price: str = "") -> Page:
+def edit_stock(state: State, stock_index: int = -1, message: str = "", new_price: str = "") -> Page:
     """Open the current-price form for the selected holding."""
     if not 0 <= stock_index < len(state.stocks):
         return holdings(state, "That holding is no longer available.")
@@ -237,12 +317,15 @@ def edit_stock(state: State, stock_index: int, message: str = "", new_price: str
             Button("Save new price", "save_price", [("stock_index", stock_index)]),
             classes="tracker-form",
         ),
+        Link("Cancel / Back to Holdings", "holdings"),
     ])
 
 
 @route
-def save_price(state: State, stock_index: int, new_price: str) -> Page:
+def save_price(state: State, stock_index: int = -1, new_price: str | None = None) -> Page:
     """Update a holding's current price after validating the selection and price."""
+    if new_price is None:
+        return holdings(state)
     if not 0 <= stock_index < len(state.stocks):
         return holdings(state, "That holding is no longer available.")
     price = read_number(new_price, 0.0)
@@ -254,8 +337,23 @@ def save_price(state: State, stock_index: int, new_price: str) -> Page:
 
 
 @route
-def remove_stock(state: State, stock_index: int) -> Page:
-    """Remove the selected record from the list of tracked holdings."""
+def remove_stock(state: State, stock_index: int = -1) -> Page:
+    """Ask for confirmation without changing the selected holding."""
+    if not 0 <= stock_index < len(state.stocks):
+        return holdings(state, "That holding is no longer available.")
+    stock = state.stocks[stock_index]
+    return screen(state, f"Remove {stock.symbol}?", [
+        Paragraph(f"Remove this {stock.symbol} holding ({stock.shares:g} shares) from your portfolio? "
+                  "This cannot be undone. Your cash balance will not change."),
+        Button("Yes, remove holding", "confirm_remove_stock", [("stock_index", stock_index)],
+               classes="tracker-remove"),
+        Link("Cancel / Keep holding", "holdings"),
+    ])
+
+
+@route
+def confirm_remove_stock(state: State, stock_index: int = -1) -> Page:
+    """Remove a holding only after the user chooses the confirmation action."""
     if not 0 <= stock_index < len(state.stocks):
         return holdings(state, "That holding is no longer available.")
     stock = state.stocks.pop(stock_index)
@@ -316,8 +414,10 @@ def settings(state: State, message: str = "", name: str = "", goal: str = "",
 
 
 @route
-def save_settings(state: State, name: str, goal: str, cash_deposit: str) -> Page:
+def save_settings(state: State, name: str | None = None, goal: str = "", cash_deposit: str = "") -> Page:
     """Update the name, goal, and accumulated cash after validating all inputs."""
+    if name is None:
+        return home(state)
     clean_name = name.strip()
     new_goal = read_number(goal, 0.0)
     deposit = read_number(cash_deposit, 0.0)
@@ -381,4 +481,4 @@ def configure_site() -> None:
 
 if __name__ == "__main__":
     configure_site()
-    start_server(initial_state())
+    start_server(load_portfolio())
