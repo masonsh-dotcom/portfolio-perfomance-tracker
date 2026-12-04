@@ -104,7 +104,10 @@ def screen(state: State, title: str, content: list) -> Page:
     )
     return Page(state, [Div(
         Paragraph("Portfolio Performance Tracker", classes="tracker-brand"),
-        navigation, Header(title), *content, classes="tracker",
+        navigation, Header(title), *content,
+        Paragraph("Temporary portfolio: holdings, portfolio name, goal, and cash are not permanently saved. "
+                  "Reloading or reopening the site starts an empty portfolio."),
+        classes="tracker",
     )])
 
 
@@ -132,7 +135,8 @@ def home(state: State, message: str = "") -> Page:
             classes="tracker-metrics",
         ),
         Paragraph(performance(cost, value)),
-        Paragraph("Enter prices manually. Your portfolio resets when you reload the site."),
+        Paragraph("Prices do not update automatically. To enter a new price, open Holdings, "
+                  "choose Edit for a stock, then Save new price."),
         Link("Add a holding", "add_stock", classes="tracker-primary"),
     ])
 
@@ -143,7 +147,15 @@ def add_stock(state: State, message: str = "", symbol: str = "", shares: str = "
     """Show the Add Stock form, preserving entries after a validation error."""
     return screen(state, "Add Stock", [
         notice(message),
-        Paragraph("Record one purchase. Use plain numbers in USD and enter the latest price yourself."),
+        Paragraph("Record one stock purchase using its ticker symbol (for example, AAPL). "
+                  "Enter the number of shares you own; fractional shares such as 2.5 are allowed."),
+        Paragraph("Both prices are for one share, not the total purchase. Use plain numbers in USD "
+                  "without dollar signs or commas (for example, 100.50). "
+                  "Shares and purchase price must be greater than zero; current price can be zero."),
+        Paragraph("Example only: AAPL, 2.5 shares, purchase price 100, current price 110. "
+                  "This gives a $250.00 cost basis, $275.00 current value, and a $25.00 gain (+10.00%)."),
+        Paragraph("Enter the current price yourself; there is no live price lookup. "
+                  "After saving, use Holdings and Edit to update the price manually."),
         Div(
             field("Ticker symbol (e.g. AAPL)", "symbol", symbol),
             field("Shares owned", "shares", shares),
@@ -180,7 +192,11 @@ def save_stock(state: State, symbol: str, shares: str,
 @route
 def holdings(state: State, message: str = "") -> Page:
     """List holdings with values, returns, and actions for each position."""
-    content = [notice(message), Link("Add a holding", "add_stock", classes="tracker-primary")]
+    content = [
+        notice(message), Link("Add a holding", "add_stock", classes="tracker-primary"),
+        Paragraph("Values and gains/losses use your last manually entered prices. "
+                  "Use Edit to update a stock's current price; prices do not refresh automatically."),
+    ]
     if not state.stocks:
         content.append(Paragraph("Your portfolio has no holdings yet."))
     for stock_index, stock in enumerate(state.stocks):
@@ -212,6 +228,9 @@ def edit_stock(state: State, stock_index: int, message: str = "", new_price: str
     return screen(state, f"Edit {stock.symbol}", [
         notice(message),
         Paragraph(f"Recorded price per share: {money(stock.current_price)}"),
+        Paragraph("Enter the latest price for one share in USD, without dollar signs or commas. "
+                  "Save new price recalculates this holding's value and return. "
+                  "It does not change your purchase price or number of shares."),
         Div(
             field("New current price per share ($)", "new_price",
                   new_price if message else str(stock.current_price)),
@@ -267,6 +286,9 @@ def summary(state: State) -> Page:
             classes="tracker-metrics",
         ),
         Header("Stock performance", 2), Paragraph(performance(cost, value)),
+        Paragraph("Gain/loss compares the current stock value with the original cost basis. "
+                  "The percentage uses that cost basis. These are unrealized returns "
+                  "based on your manually entered prices; cash is excluded from stock returns."),
         Paragraph(best_holding),
         Header("Investment goal", 2), Paragraph(goal_text),
         Paragraph("Goal progress includes cash. Stock returns use the cost basis of the holdings."),
